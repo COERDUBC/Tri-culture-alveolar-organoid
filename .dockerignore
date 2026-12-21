@@ -1,0 +1,13 @@
+# Only the analysis code and package locks are needed in the build context.
+**
+!config.yml
+!docker/
+!docker/linux-*.lock
+!r_scripts/
+!r_scripts/common.R
+!r_scripts/01_import.R
+!r_scripts/02_de.R
+!r_scripts/03_gsea.R
+!r_scripts/06_deconvolution.R
+!r_scripts/07_lr.R
+!r_scripts/08_nichenet.R

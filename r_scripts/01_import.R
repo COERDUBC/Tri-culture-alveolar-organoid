@@ -1,19 +1,37 @@
 #!/usr/bin/env Rscript
-# 01 — Import Salmon counts, fit the limma-voom model, sample QC (PCA, distances).
+# 01 — Import filtered counts or Salmon output, fit the limma-voom model, sample QC (PCA, distances).
 # Batch is a covariate in the model; removeBatchEffect is used for PLOTS ONLY.
+
+# The CSVs are a pair exported after filterByExpr and before TMM.
+csv_files <- c(counts = "data/gene_counts_filtered.csv", metadata = "data/sample_metadata.csv")
+mode <- Sys.getenv("FIBRES_INPUT", "auto")
+if (!mode %in% c("auto", "csv", "salmon"))
+  stop("FIBRES_INPUT must be auto, csv or salmon.", call. = FALSE)
+if (mode == "auto") mode <- if (any(file.exists(csv_files))) "csv" else "salmon"
+if (mode == "csv" && !all(file.exists(csv_files)))
+  stop("Missing filtered input: ", paste(csv_files[!file.exists(csv_files)], collapse = ", "),
+       ". Supply both CSVs or set FIBRES_INPUT=salmon.", call. = FALSE)
+message("Stage 01 input: ", mode)
 
 # Stage 01 is the start of a new analysis. If OUT was explicitly supplied,
 # common.R honours it; otherwise this option creates a fresh timestamped run.
 options(fibres.start_new_run = TRUE)
 source("r_scripts/common.R")
 suppressPackageStartupMessages({
-  library(tximport); library(edgeR); library(limma); library(matrixStats)
+  library(edgeR); library(limma); library(matrixStats)
 })
 
 # --- samples ---------------------------------------------------------------
-samples <- read_csv(cfg$input$metadata, show_col_types = FALSE) |> as.data.frame()
+metadata <- if (mode == "csv") csv_files[["metadata"]] else cfg$input$metadata
+samples <- read_csv(metadata, col_types = cols(sample = "c"), show_col_types = FALSE) |>
+  as.data.frame()
 cond <- cfg$design$condition_column
+required <- c("sample", cond, all.vars(as.formula(cfg$design$formula)))
+if (!all(required %in% names(samples)))
+  stop("Missing metadata columns: ", paste(setdiff(required, names(samples)), collapse = ", "))
 samples <- samples[!is.na(samples[[cond]]) & samples[[cond]] != "NA", ]
+if (anyNA(samples$sample) || any(!nzchar(samples$sample)) || anyDuplicated(samples$sample))
+  stop("Sample IDs must be unique and nonempty.")
 rownames(samples) <- samples$sample
 configured_conditions <- names(condition_label_map())
 observed_conditions <- unique(as.character(samples[[cond]]))
@@ -29,37 +47,58 @@ for (v in setdiff(all.vars(as.formula(cfg$design$formula)), cond))
   samples[[v]] <- factor(samples[[v]])
 
 # --- counts ----------------------------------------------------------------
-files <- file.path(cfg$input$salmon_dir, rownames(samples), "quant.sf")
-names(files) <- rownames(samples)
-if (any(!file.exists(files))) stop("Missing quant.sf: ",
-                                   paste(names(files)[!file.exists(files)], collapse = ", "))
-
-t2g <- read_tsv(cfg$input$tx2gene, col_names = FALSE, show_col_types = FALSE)
-t2g[[1]] <- sub("\\.\\d+$", "", t2g[[1]])          # strip transcript version
-txi <- tximport(files, type = "salmon", tx2gene = t2g[, 1:2], ignoreTxVersion = TRUE)
-
-# gene_id -> symbol: tx2gene column 3, then OrgDb for whatever is left.
-sym <- if (ncol(t2g) >= 3) {
-  m <- distinct(t2g[, 2:3]); setNames(m[[2]], m[[1]])
-} else setNames(character(0), character(0))
-sym[sym == "" | sym == names(sym)] <- NA
-gaps <- setdiff(rownames(txi$counts), names(sym)[!is.na(sym)])
-if (length(gaps) && requireNamespace(cfg$project$orgdb, quietly = TRUE)) {
-  db <- getExportedValue(cfg$project$orgdb, cfg$project$orgdb)
-  hit <- suppressMessages(tryCatch(AnnotationDbi::mapIds(
-    db, keys = gaps, column = "SYMBOL", keytype = "ENSEMBL", multiVals = "first"),
-    error = function(e) NULL))
-  if (!is.null(hit)) sym[names(hit)[!is.na(hit)]] <- hit[!is.na(hit)]
-}
-symbols <- coalesce(unname(sym[rownames(txi$counts)]), rownames(txi$counts))
-names(symbols) <- rownames(txi$counts)
-message("Genes without a symbol (shown as Ensembl ID): ",
-        sum(symbols == names(symbols)), " / ", length(symbols))
-
-# --- model -----------------------------------------------------------------
-dge <- DGEList(round(txi$counts), samples = samples)
 design <- model.matrix(as.formula(cfg$design$formula), data = samples)
-dge <- dge[filterByExpr(dge, design), , keep.lib.sizes = FALSE]
+if (mode == "csv") {
+  x <- read_csv(csv_files[["counts"]], name_repair = "check_unique",
+                col_types = cols(gene_id = "c", gene = "c", .default = "d"))
+  stop_for_problems(x)
+  if (!all(c("gene_id", "gene") %in% names(x)) || !nrow(x) ||
+      anyNA(x$gene_id) || any(!nzchar(x$gene_id)) || anyDuplicated(x$gene_id))
+    stop("Expected gene_id (unique and nonempty) and gene columns.")
+  ids <- setdiff(names(x), c("gene_id", "gene"))
+  if (!setequal(ids, samples$sample))
+    stop("Count columns and sample metadata differ. ", set_diff_text(samples$sample, ids))
+  counts <- as.matrix(x[, samples$sample, drop = FALSE])
+  rownames(counts) <- x$gene_id
+  if (any(!is.finite(counts)) || any(counts < 0 | counts != round(counts)) ||
+      any(colSums(counts) == 0))
+    stop("Expected nonnegative integer counts before TMM, with no empty samples.")
+  symbols <- setNames(coalesce(na_if(x$gene, ""), x$gene_id), x$gene_id)
+  dge <- DGEList(counts, samples = samples)
+} else {
+  suppressPackageStartupMessages(library(tximport))
+  files <- file.path(cfg$input$salmon_dir, rownames(samples), "quant.sf")
+  names(files) <- rownames(samples)
+  if (any(!file.exists(files))) stop("Missing quant.sf: ",
+                                     paste(names(files)[!file.exists(files)], collapse = ", "))
+
+  t2g <- read_tsv(cfg$input$tx2gene, col_names = FALSE, show_col_types = FALSE)
+  t2g[[1]] <- sub("\\.\\d+$", "", t2g[[1]])          # strip transcript version
+  txi <- tximport(files, type = "salmon", tx2gene = t2g[, 1:2], ignoreTxVersion = TRUE)
+
+  # gene_id -> symbol: tx2gene column 3, then OrgDb for whatever is left.
+  sym <- if (ncol(t2g) >= 3) {
+    m <- distinct(t2g[, 2:3]); setNames(m[[2]], m[[1]])
+  } else setNames(character(0), character(0))
+  sym[sym == "" | sym == names(sym)] <- NA
+  gaps <- setdiff(rownames(txi$counts), names(sym)[!is.na(sym)])
+  if (length(gaps) && requireNamespace(cfg$project$orgdb, quietly = TRUE)) {
+    db <- getExportedValue(cfg$project$orgdb, cfg$project$orgdb)
+    hit <- suppressMessages(tryCatch(AnnotationDbi::mapIds(
+      db, keys = gaps, column = "SYMBOL", keytype = "ENSEMBL", multiVals = "first"),
+      error = function(e) NULL))
+    if (!is.null(hit)) sym[names(hit)[!is.na(hit)]] <- hit[!is.na(hit)]
+  }
+  symbols <- coalesce(unname(sym[rownames(txi$counts)]), rownames(txi$counts))
+  names(symbols) <- rownames(txi$counts)
+  message("Genes without a symbol (shown as Ensembl ID): ",
+          sum(symbols == names(symbols)), " / ", length(symbols))
+
+  dge <- DGEList(round(txi$counts), samples = samples)
+  dge <- dge[filterByExpr(dge, design), , keep.lib.sizes = FALSE]
+}
+
+# Both paths now contain filtered counts with library sizes computed after filtering.
 dge <- calcNormFactors(dge, method = "TMM")
 v <- voom(dge, design)
 fit <- lmFit(v, design)

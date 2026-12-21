@@ -90,9 +90,18 @@ resolve_groups <- function(cell_types, patterns) {
 
 # --- Required CIBERSORTx results -------------------------------------------
 cib_cfg <- cfg$deconvolution$cibersortx
+local_result <- "data/CIBERSORTx_cap4_Results.csv"
+if (file.exists(local_result)) {
+  # Keep the portable primary result independent of any machine-specific reference.
+  cib_cfg$GSE136831_lineage_result <- local_result
+  cib_cfg$GSE136831_lineage_result_sensitivity <- ""
+  message("Using the local primary result only. Skipping reference sensitivity.")
+}
 GSE136831_path <- required_file(
   cib_cfg$GSE136831_lineage_result,
-  "GSE136831 lineage CIBERSORTx result")
+  paste0("GSE136831 lineage CIBERSORTx result (supply ", local_result,
+         " or set deconvolution.cibersortx.GSE136831_lineage_result)"))
+message("CIBERSORTx input: ", GSE136831_path)
 GSE136831_cib <- read_cibersortx(
   GSE136831_path, "GSE136831 lineage CIBERSORTx result")
 
